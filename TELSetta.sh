@@ -1,8 +1,9 @@
 #The default command to run this program on a given client is:
-#bash TELSetta.sh -c "7TCY" -r true -l "1"
+#bash TELSetta.sh -c "7TCY" true -l "1"
 #This remakes the 1TEL subunit, fuses it to your client once, and tests the different alignments of the polymers to see which is best.
 
 TELSAM_version="1TEL"
+space_group="9DOC"
 pymol_setting="true"
 linker_variant=""
 degree_rotation=""
@@ -24,7 +25,7 @@ if [ ! -x "$gene_designer" ]; then
     exit 1
 fi
 
-while getopts "pt:c:s:l:u:d:r:oen:" flag
+while getopts "pt:c:s:l:u:d:oen:" flag
 do
     case "${flag}" in
         p) pymol_setting="false";;
@@ -34,7 +35,6 @@ do
         l) linker_variant="${OPTARG}";;
         u) unit_cell_ab="${OPTARG}";;
         d) degree_rotation="${OPTARG}";;
-        r) remake_TELSAM="${OPTARG}";;
         o) optimize_TELSAM="true";;
         e) exhaustive="true";;
         n) native_PDB="${OPTARG}";;
@@ -51,7 +51,6 @@ cmd_base=(
     -s "$client_start_residue" \
     -u "$unit_cell_ab" \
     -d "$degree_rotation" \
-    -r "$remake_TELSAM" \
     -n "$native_PDB" \
 )
 if [ "$optimize_TELSAM" = "true" ]; then
