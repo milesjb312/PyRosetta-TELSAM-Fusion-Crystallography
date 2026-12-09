@@ -1,0 +1,4 @@
+0_126_-15
+Interface energy minus initial polymer interface energy: -12.313261539922678
+0_126_-14
+Interface energy minus initial polymer interface energy: -12.31326153984628

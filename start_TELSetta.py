@@ -71,7 +71,9 @@ from matplotlib import pyplot as plt
 #-score_symm_complex
 pyrosetta.init("-crystal_refine -cryst::refinable_lattice -mute all")
 rosetta.basic.options.set_real_option("cryst:interaction_shell",12.0)
-#pyrosetta.init()
+calculator_factory = CalculatorFactory.Instance()
+if not calculator_factory.check_calculator_exists("sasa"):
+	calculator_factory.register_calculator("sasa", SasaCalculatorLegacy())
 
 class TELSetta:
 	"""Using PyRosetta, creates a 1TEL fusion to a target protein to create a TFC (TELSAM Fusion Construct), docks the TFC against itself in the P65 space group at several\
@@ -87,10 +89,11 @@ class TELSetta:
 	-o "optimize" (bool indicating whether a precise set of inputs including linker_variant and unit_cell_ab should be further refined.)\n
 	-e "exhaustive" (bool indicating whether all poses should be modeled and scored, or whether Monte Carlo sampling should proceed)\n
 	-s "client_start_residue" (the residue number in the client protein from which to begin fusion)
-	-n "native_PDB" (PDB id of a native structure to compare to the final solution)"""
+	-n "native_pdb" (PDB id of a native structure to compare to the final solution)"""
 	def __init__(self):
 		self.TELSAM_version = "1TEL"
 		self.client_pdb = None
+		self.client_path = None
 		self.client_start_residue = None
 		self.linker_variant = None
 		self.unit_cell_ab = None
@@ -108,7 +111,7 @@ class TELSetta:
 			)
 		}
 		try:
-			optlist, args = getopt.getopt(sys.argv[1:], "t:c:l:u:d:r:oe:s:n:g:")
+			optlist, args = getopt.getopt(sys.argv[1:], "t:c:l:u:d:r:oes:n:g:")
 			for o, a in optlist:
 				if o == '-t':
 					if a != "1TEL":
@@ -117,16 +120,18 @@ class TELSetta:
 					else:
 						self.TELSAM_version = a
 				elif o == '-c':
-					self.client_pdb = a
+					if ".pdb" not in a:
+						self.client_pdb = a
+					else:
+						subprocess.run(["cp",a,os.path.join(self.input_models_path,f"{self.client_pdb}.pdb")],check=True)
+						self.client_path = os.path.join(self.input_models_path,f"{self.client_pdb}.pdb")
+						self.client_pdb = os.path.splitext(os.path.basename(a))[0]
 				elif o == '-s':
 					if a!="":
 						self.client_start_residue = int(a)
 				elif o == '-l':
 					if a!="":
 						self.linker_variant = int(a)
-						self.start_residue_to_superimpose = 17
-						if self.linker_variant>=16:
-							self.start_residue_to_superimpose = 24
 				elif o =='-u':
 					if a!="":
 						self.unit_cell_ab = float(a)
@@ -138,7 +143,8 @@ class TELSetta:
 				elif o == '-e':
 					self.exhaustive = True
 				elif o == '-n':
-					self.native_PDB = a
+					self.native_pdb = a
+					self.native_pdb_path = os.path.join(os.path.dirname(__file__),f'TELSAM_in_SGs',f"{self.native_pdb}_with_linker.pdb")
 				else:
 					print(f'Unhandled argument: {o}')
 					sys.exit(1)
@@ -149,14 +155,16 @@ class TELSetta:
 				self.centroids = False
 			if self.linker_variant is None:
 				self.linker_variant = 0
-			if self.start_residue_to_superimpose is None:
-				self.start_residue_to_superimpose = 17
 		except getopt.GetoptError as err:
 			print(err)
 			sys.exit(1)
 
-		self.base = os.path.join(os.path.dirname(__file__),str(self.linker_variant))
+		self.base = os.path.dirname(__file__)
 		os.makedirs(self.base,exist_ok=True)
+		self.output_models_path = os.path.join(self.base,f'output_models')
+		os.makedirs(self.output_models_path,exist_ok=True)
+		self.input_models_path = os.path.join(self.base,'input_models')
+		os.makedirs(self.input_models_path,exist_ok=True)
 		self.interfaced = False
 		self.scores = {True:200000,False:200000}
 		self.scores_files = {True:os.path.join(self.base,f'interfaced_scores_file.txt'),False:os.path.join(self.base,f'scores_file.txt')}
@@ -164,12 +172,20 @@ class TELSetta:
 
 		self.pmm = PyMOLMover()
 		self.pmm.keep_history(True)
-		self.energies_vs_ucab_vs_deg = {'linker':[],'energy':[],'ucab':[],'deg':[]}
-		self.interfaced_energies_vs_ucab_vs_deg = {'linker':[],'energy':[],'ucab':[],'deg':[]}
+		self.energies_vs_ucab_vs_deg = {'linker':[],'energy':[],'fa_rep':[],'ucab':[],'deg':[]}
+		self.interfaced_energies_vs_ucab_vs_deg = {'linker':[],'delta energy':[],'delta fa_rep':[],'ucab':[],'deg':[]}
 		self.furthest_x = 0
 		self.to_fullatom = SwitchResidueTypeSetMover("fa_standard")
 		self.setup_for_refinement()
 		self.validate_TELSAM()
+
+	def send_to_pymol(self,pose):
+		"""This command should fix all those pesky ugly chains that look like chunky tubes with no secondary structure.
+		It's just for looks though, so I'll not be using it for now."""
+		dssp = Dssp(pose)
+		dssp.insert_ss_into_pose(pose)
+		self.pmm.apply(pose)
+		self.pmm.send_ss(pose, pose.secstruct())
 
 	def setup_for_refinement(self):
 		"""Assigns self.sf as get_score_function()\n
@@ -185,8 +201,8 @@ class TELSetta:
 		self.sf.set_weight(rosetta.core.scoring.coordinate_constraint, 1.0)
 		self.sf.set_weight(rosetta.core.scoring.atom_pair_constraint, 1.0)
 		self.interface_sf = self.sf.clone()
-		self.interface_sf.set_weight(rosetta.core.scoring.coordinate_constraint, 0.0)
-		self.interface_sf.set_weight(rosetta.core.scoring.atom_pair_constraint, 0.0)
+		self.interface_sf.set_weight(rosetta.core.scoring.coordinate_constraint, 1.0)
+		self.interface_sf.set_weight(rosetta.core.scoring.atom_pair_constraint, 1.0)
 		#self.sf = ScoreFunctionFactory.create_score_function("beta_nov16_cart")
 		#Relax mover
 		self.relax = FastRelax()
@@ -211,7 +227,7 @@ class TELSetta:
 			lines = file.readlines()
 			for line in lines:
 				line = line.strip()
-				if not os.path.exists(os.path.join(self.base,f'TELSAM_in_SGs', f'{line}_with_linker.pdb')):
+				if not os.path.exists(os.path.join(os.path.dirname(__file__),f'TELSAM_in_SGs', f'{line}_with_linker.pdb')):
 					self.remake_TELSAM(line)
 
 	def add_coordinate_constraints(self, pose, standard_deviation=2,tolerance=1):
@@ -219,7 +235,7 @@ class TELSetta:
 		TELS_func = rosetta.core.scoring.func.HarmonicFunc(0.0, 1.0)
 		reference_atom = AtomID(1, 1)
 		for chain in range(1, pose.num_chains() + 1):
-			for residue in range(pose.chain_begin(chain), pose.chain_begin(chain)+self.TELSAM_module_end):
+			for residue in range(pose.chain_begin(chain), self.TELSAM.chain_end(1)-17+self.linker_variant+1):
 				for atom in range(1, pose.residue(residue).natoms() + 1):
 					atom_id = AtomID(atom, residue)
 					constraint = rosetta.core.scoring.constraints.CoordinateConstraint(
@@ -231,7 +247,13 @@ class TELSetta:
 					pose.add_constraint(constraint)
 
 		for chain in range(1,pose.num_chains()+1):
-			for first_residue in range(pose.chain_begin(chain)+self.TELSAM_module_end, pose.chain_end(chain)+1):
+			client_start = (
+				pose.chain_begin(chain)
+				+ self.TELSAM.chain_end(1)
+				- 17
+				+ self.linker_variant
+			)
+			for first_residue in range(client_start, pose.chain_end(chain)+1):
 				if pose.residue(first_residue).is_virtual_residue():
 					continue
 				for second_residue in range(first_residue + 7, pose.chain_end(chain)+1):
@@ -255,12 +277,12 @@ class TELSetta:
 	def passes_fa_rep_filter(self, pose):
 		"""Return False when the pose has excessive repulsive energy."""
 		self.sf(pose)
-		fa_rep_energy = pose.energies().total_energies()[fa_rep]*self.sf.get_weight(fa_rep)
+		fa_rep_energy = pose.energies().total_energies()[pyrosetta.rosetta.core.scoring.fa_rep]*self.sf.get_weight(pyrosetta.rosetta.core.scoring.fa_rep)
 		passes = fa_rep_energy <= self.fa_rep_cutoff
 		print(f"fa_rep: {fa_rep_energy:.3f} (cutoff: {self.fa_rep_cutoff:.3f})")
 		return passes
 
-	def refine(self,pose) -> float:
+	def refine_fusion(self,pose) -> float:
 		"""Creates a movemap, freezing bb and chi angles, then unfreezing the atoms that are outside of the 1TEL module.\n
 		Then, changes self.min_mover to have the movemap that was just created.\n
 		Then, applies self.min_mover to the current pose.\n
@@ -278,7 +300,7 @@ class TELSetta:
 		#for every chain. Later, this information is passed into the min_mover as the list of residues that are allowed to move and in what ways they can move.
 		#Theoretically, the 1TEL subunit itself should not change much.
 		for chain in range(1,pose.num_chains()+1):
-			for i in range(pose.chain_end(chain)-self.client.total_residue()-self.start_residue_to_superimpose,pose.chain_end(chain)+1):
+			for i in range(pose.chain_end(chain)-self.client_pose.total_residue()-17+self.linker_variant,pose.chain_end(chain)+1):
 				movemap.set_bb(i, True)
 				movemap.set_chi(i, True)
 		#Refine gently
@@ -321,13 +343,17 @@ class TELSetta:
 		bound_score = self.interface_sf(explicit_pose)
 		separated_score = self.interface_sf(chain_a) + self.interface_sf(other_chains)
 		interface_energy = bound_score - separated_score
+		bound_fa_rep = (explicit_pose.energies().total_energies()[pyrosetta.rosetta.core.scoring.fa_rep])*self.interface_sf.get_weight(pyrosetta.rosetta.core.scoring.fa_rep)
+		separated_fa_rep = (chain_a.energies().total_energies()[pyrosetta.rosetta.core.scoring.fa_rep] + other_chains.energies().total_energies()[pyrosetta.rosetta.core.scoring.fa_rep])*self.interface_sf.get_weight(pyrosetta.rosetta.core.scoring.fa_rep)
+		interface_fa_rep = bound_fa_rep - separated_fa_rep
 		print(f"Bound score: {bound_score:.3f}")
 		print(f"Separated score: {separated_score:.3f}")
 		print(f"Bound - separated interface energy: {interface_energy:.3f}")
-		return interface_energy
+		return interface_energy, interface_fa_rep
 
-	def interface_refine(self,pose) -> float:
-		"""First, creates chain selectors for all chains.\n
+	def interface_refine(self,pose) -> tuple:
+		"""Accepts a symmetric pose.
+		First, creates chain selectors for all chains.\n
 		Then, creates NeighborhoodResidueSelectors that accept the chain selectors as arguments...\n
 		Then, creates an OrResidueSelector that accepts both NeighborhoodResidueSelectors as arguments...\n
 		Then, actually generates a selection by applying the previous selector on the pose.\n
@@ -362,7 +388,7 @@ class TELSetta:
 		for chain in range(1, pose.num_chains() + 1):
 			first_module_residue = pose.chain_begin(chain)
 			last_module_residue = min(
-				first_module_residue + self.TELSAM_module_end - 1,
+				first_module_residue + self.TELSAM.chain_end(1)-17+self.linker_variant - 1,
 				pose.chain_end(chain),
 			)
 			if first_module_residue <= last_module_residue:
@@ -375,14 +401,12 @@ class TELSetta:
 		)
 		non_interface_sel = NotResidueSelector(all_interface_sel)#Finally, create a selector that includes all the atoms not in all_interface_sel
 
-		# MoveMap DOESN'T SEEM TO BE WORKING
 		movemap_factory = MoveMapFactory()
 		movemap_factory.add_bb_action(move_map_action.mm_disable,TrueResidueSelector())
 		movemap_factory.add_chi_action(move_map_action.mm_disable,TrueResidueSelector())
 		movemap_factory.add_bb_action(move_map_action.mm_enable,all_interface_sel)
 		movemap_factory.add_chi_action(move_map_action.mm_enable,all_interface_sel)
 
-		# TaskFactory DOESN'T SEEM TO BE WORKING
 		tf = TaskFactory()
 		tf.push_back(RestrictToRepacking())
 		tf.push_back(OperateOnResidueSubset(PreventRepackingRLT(),non_interface_sel))
@@ -393,13 +417,13 @@ class TELSetta:
 		print(f"Buried unsatisfied interfacial polars: {BuriedUnsatHbondFilter().report_sm(pose)}")
 		print(f'Interface SASA: {InterfaceSasaFilter().report_sm(pose)}')
 		try:
-			score = self.bound_separated_interface_energy(pose)
+			interface_energy, interface_fa_rep = self.bound_separated_interface_energy(pose)
 			self.interfaced = True
 		except Exception as e:
 			print(f'Bound-versus-separated scoring failed: {e}')
-			score = self.refine(pose)
+			score = self.refine_fusion(pose)
 			self.interfaced = False
-			return score
+			return score, None
 
 		iam_string = "A_"
 		for chain in range(2,pose.num_chains()+1):
@@ -426,7 +450,7 @@ class TELSetta:
 			print(f'interface_set: {interface_set}')
 		except Exception as e:
 			print(f'InterfaceAnalyzerMover diagnostics failed: {e}')
-		return score
+		return interface_energy, interface_fa_rep
 
 	def get_CRYST1(self,pdb):
 		"""Accepts a PDB file and returns the CRYST1 line from that file as a tuple with (a,b,c,alpha,beta,gamma)."""
@@ -504,6 +528,26 @@ class TELSetta:
 		v = xyzVector_double_t(0.0, 0.0, 0.0) #No translation
 		pose.apply_transform_Rx_plus_v(R, v)
 		return pose
+
+	def symm_rotate_pose(self,pose,deg):
+		"""THIS FUNCTION SHOULD NOT BE USED. While the rotation is geometrically correct as far as I can tell,
+		the function does not ensure that the proper number of chains are included in an interaction after the rotation
+		is applied. Because SetupForSymmetryMover instantiates a fixed number of chains based on the original pose,
+		yet a rotated pose might reach out far enough to touch other chains (or it might no longer make contact with
+		certain chains), the method is essentially useless. That means that this application of Rosetta loses any
+		potential efficiency gains normally obtained by using a single pose and updating that pose. A new pose MUST
+		be created each time you want to score a different unit cell size or rotated version of a TELSAM fusion polymer.
+		ALTERNATIVE OPTION:
+		Copilot claims that you could build one pose with a 'superset of possible neighbors' that would ensure that
+		any rotated pose already includes all the chains it could possibly contact. I haven't yet attempted that,
+		but it should be done when we have the code totally finished to see if it will in fact increase efficiency
+		(I highly doubt it, as it would require modeling many MANY more atoms)"""
+		info = rosetta.core.pose.symmetry.symmetry_info(pose)
+		j = info.get_jump_num("SUB")
+		assert j > 0 and info.jump_is_independent(j)
+		rosetta.protocols.rigid.RigidBodyDeterministicSpinMover(
+			j, xyzVector_double_t(0, 0, 1), xyzVector_double_t(0, 0, 0), deg
+		).apply(pose)
 		
 	def chart(self,linker:int):
 		"""Primarily makes a heat map of energies related to unit cell ab and degree of rotation for each linker length variant.\n
@@ -542,19 +586,19 @@ class TELSetta:
 			for j in range(len(aboi_set_list)):
 				text = ax.text(j,i,"{:.3e}".format(energy_array[i,j]),
 				   ha='center',va='center',color='w')
-		ax.set_title(f'Energies of UCAB:Degree Combinations for {self.TELSAM_version}--{self.client_pdb}_{linker}')
-		fig.savefig(os.path.join(self.base,f"Energies of UCAB_Degree Combinations for {self.TELSAM_version}--{self.client_pdb}_{linker}"))
+		ax.set_title(f'Energies of UCAB:Degree Combinations for {self.native_pdb}-hlx{linker}-{self.client_pdb}')
+		fig.savefig(os.path.join(self.base,f"Energies of UCAB_Degree Combinations for {self.native_pdb}-{linker}-{self.client_pdb}"))
 		with open(os.path.join(self.base,f"{linker}_chart.json"),"w") as file:
 			json.dump(data,file,indent=4)
 		
 		#print(data["aboi"][::],data["doi"][::],data["eoi"][::])
 		ax = fig.add_subplot(projection='3d')
 		ax.scatter(data["aboi"],data["doi"],data["eoi"])
-		ax.set_title(f'Energies of UCAB:Degree Combinations for {self.TELSAM_version}--{self.client_pdb}_{linker}')
+		ax.set_title(f'Energies of UCAB:Degree Combinations for {self.native_pdb}-{linker}-{self.client_pdb}')
 		ax.set_xlabel('Unit Cell AB Length (Angstroms)')
 		ax.set_ylabel('Degree of Polymer Rotation (Degrees)')
 		ax.set_zlabel('Energy (REU)')
-		fig.savefig(os.path.join(self.base,f"Energies of UCAB_Degree Combinations for {self.TELSAM_version}--{self.client_pdb}_{linker}"))
+		fig.savefig(os.path.join(self.base,f"Energies of UCAB_Degree Combinations for {self.native_pdb}-{linker}-{self.client_pdb}"))
 		plt.close(fig)
 
 	def remake_TELSAM(self,sg_pdb:str):
@@ -684,22 +728,21 @@ class TELSetta:
 			os.remove(os.path.join(os.path.dirname(__file__),f'TELSAM_in_SGs',f'{sg_pdb}.clean.pdb'))
 
 	def fuse(self):
-		########################## CREATE TELSAM FUSION! ######################################
+		"""This function creates a TELSAM fusion between the Native PDB (A TELSAM model) and the client PDB."""
+		print(f'Fusing {self.client_pdb} to {self.native_pdb} with hlx variant {self.linker_variant}.')
 		try:
-			self.client = Pose()
-			if ".pdb" not in self.client_pdb:
+			self.TELSAM = pose_from_pdb(self.native_pdb_path)
+			self.client_pose = Pose()
+			if self.client_path==None:
 				url = f"https://files.rcsb.org/download/{self.client_pdb}.pdb"
 				pdb_text = requests.get(url,headers=self.headers).text
-				with open(os.path.join(self.base,f"{self.client_pdb}.pdb"),"w") as file:
+				with open(os.path.join(self.input_models_path,f"{self.client_pdb}.pdb"),"w") as file:
 					file.write(pdb_text)
-			else:
-				client_path = self.client_pdb
-				self.client_pdb = os.path.basename(client_path)
-				subprocess.run(["cp",client_path,os.path.join(self.base,f"{self.client_pdb}.pdb")],check=True)
-			cleanATOM(os.path.join(self.base,f"{self.client_pdb}.pdb"))
-			temp_pose = pose_from_pdb(os.path.join(self.base,f"{self.client_pdb}.clean.pdb"))
-			os.remove(os.path.join(self.base,f"{self.client_pdb}.pdb"))
-			os.remove(os.path.join(self.base,f"{self.client_pdb}.clean.pdb"))
+				self.client_path = os.path.join(self.input_models_path,f"{self.client_pdb}.pdb")
+			cleanATOM(os.path.join(self.input_models_path,f"{self.client_pdb}.pdb"))
+			temp_pose = pose_from_pdb(os.path.join(self.input_models_path,f"{self.client_pdb}.clean.pdb"))
+			os.remove(os.path.join(self.input_models_path,f"{self.client_pdb}.pdb"))
+			os.remove(os.path.join(self.input_models_path,f"{self.client_pdb}.clean.pdb"))
 			
 			if self.client_start_residue is None:
 				#Extract first 4-aa helical region from target protein to fuse to TELSAM:
@@ -707,13 +750,13 @@ class TELSetta:
 				dssp.insert_ss_into_pose(temp_pose)
 				ss_string = temp_pose.secstruct()
 				first_helix = ss_string.find("HHHHH")
-				append_subpose_to_pose(self.client,temp_pose,temp_pose.chain_begin(1)+first_helix,temp_pose.chain_end(1))
+				append_subpose_to_pose(self.client_pose,temp_pose,temp_pose.chain_begin(1)+first_helix,temp_pose.chain_end(1))
 			else:
-				append_subpose_to_pose(self.client,temp_pose,temp_pose.chain_begin(1)+self.client_start_residue-1,temp_pose.chain_end(1))
-			client_start = self.client.chain_begin(1)
-			if self.client.residue(client_start).has_variant_type(rosetta.core.chemical.LOWERTERM_TRUNC_VARIANT):
+				append_subpose_to_pose(self.client_pose,temp_pose,temp_pose.chain_begin(1)+self.client_start_residue-1,temp_pose.chain_end(1))
+			client_start = self.client_pose.chain_begin(1)
+			if self.client_pose.residue(client_start).has_variant_type(rosetta.core.chemical.LOWERTERM_TRUNC_VARIANT):
 				rosetta.core.pose.remove_variant_type_from_pose_residue(
-					self.client,
+					self.client_pose,
 					rosetta.core.chemical.LOWERTERM_TRUNC_VARIANT,
 					client_start,
 				)
@@ -722,85 +765,85 @@ class TELSetta:
 				os.remove(os.path.join(self.base,f'scores_file.txt'))
 			if os.path.exists(os.path.join(self.base,f'interfaced_scores_file.txt')):
 				os.remove(os.path.join(self.base,f'interfaced_scores_file.txt'))
-			self.TELSAM = self.linker.clone()
-			self.start_residue_to_superimpose-=self.linker_variant
-			self.TELSAM_module_end = self.TELSAM.chain_end(1)-self.start_residue_to_superimpose-1
-			TELSAM_residues_to_superimpose = range(self.TELSAM.chain_end(1)-self.start_residue_to_superimpose,self.TELSAM.chain_end(1)-self.start_residue_to_superimpose+3)
+
+			TELSAM_residues_to_superimpose = range(self.TELSAM.chain_end(1)-17+self.linker_variant,self.TELSAM.chain_end(1)-17+self.linker_variant+3)
 			client_residues_to_superimpose = range(1,4)
 			atom_map = AtomID_Map()
-			initialize_atomid_map(atom_map, self.client, AtomID())
+			initialize_atomid_map(atom_map, self.client_pose, AtomID())
 
 			#Map CA atoms between residues
 			for CR, TR in zip(client_residues_to_superimpose,TELSAM_residues_to_superimpose):
-				client_atom = AtomID(self.client.residue(CR).atom_index("CA"), CR)
+				client_atom = AtomID(self.client_pose.residue(CR).atom_index("CA"), CR)
 				TELSAM_atom = AtomID(self.TELSAM.residue(TR).atom_index("CA"), TR)
 				atom_map.set(client_atom,TELSAM_atom)
-			superimpose_pose(self.client,self.TELSAM,atom_map)
+			superimpose_pose(self.client_pose,self.TELSAM,atom_map)
+
+			#Clone TELSAM pose for fusion generation
+			self.fusion = self.TELSAM.clone()
 
 			#Delete overlap
-			delete_region(self.TELSAM,self.TELSAM.chain_end(1)-self.start_residue_to_superimpose,self.TELSAM.chain_end(1))
+			delete_region(self.fusion,self.fusion.chain_end(1)-17+self.linker_variant,self.fusion.chain_end(1))
 			#Fuse
-			append_pose_to_pose(self.TELSAM,self.client,new_chain=False)
-			self.TELSAM.conformation().declare_chemical_bond(self.TELSAM.chain_end(1)-self.client.total_residue(),"C",self.TELSAM.chain_end(1)-self.client.total_residue()+1,"N")
-			self.add_coordinate_constraints(self.TELSAM)
+			append_pose_to_pose(self.fusion,self.client_pose,new_chain=False)
+			self.fusion.conformation().declare_chemical_bond(self.fusion.chain_end(1)-self.client_pose.total_residue(),"C",self.fusion.chain_end(1)-self.client_pose.total_residue()+1,"N")
+			self.add_coordinate_constraints(self.fusion)
 
 			#Refine
 			movemap = MoveMap()
 			movemap.set_bb(False)
 			movemap.set_chi(False)
-			for i in range(self.TELSAM.chain_end(1)-self.client.total_residue()-self.start_residue_to_superimpose,self.TELSAM.chain_end(1)+1):
+			for i in range(77,self.fusion.chain_end(1)+1):
 				movemap.set_bb(i, True)
 				movemap.set_chi(i, True)
 			#Refine gently
 			self.min_mover.movemap(movemap)
-			#self.packer.apply(self.TELSAM)
-			self.min_mover.apply(self.TELSAM)
+			#self.packer.apply(self.fusion)
+			self.min_mover.apply(self.fusion)
 			self.relax.set_movemap(movemap)
-			self.relax.apply(self.TELSAM)
+			self.relax.apply(self.fusion)
 			#print(f'Fusing TELSAM to {self.client_pdb}...')
-			if not self.passes_fa_rep_filter(self.TELSAM):
+			if not self.passes_fa_rep_filter(self.fusion):
 				raise RuntimeError("Initial fusion rejected by the fa_rep filter")
 
 			#Realign to SG_PDB at the polymer extension interface
 			TELSAM_residues_to_superimpose = [2,30,31,32,34,53,57,62,65,69]
 			atom_map = AtomID_Map()
-			initialize_atomid_map(atom_map, self.linker, AtomID())
+			initialize_atomid_map(atom_map, self.TELSAM, AtomID())
 			for R in (TELSAM_residues_to_superimpose):
-				E_atom = AtomID(self.TELSAM.residue(R).atom_index("CA"), R)
-				S_atom = AtomID(self.linker.residue(R).atom_index("CA"), R)
+				E_atom = AtomID(self.fusion.residue(R).atom_index("CA"), R)
+				S_atom = AtomID(self.TELSAM.residue(R).atom_index("CA"), R)
 				atom_map.set(E_atom,S_atom)
-			superimpose_pose(self.linker,self.TELSAM,atom_map)
+			superimpose_pose(self.TELSAM,self.fusion,atom_map)
 
 			#Save so you can extract the furthest_x coordinate and refine correctly
-			self.linker_pdb = os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}.pdb')
-			self.TELSAM.dump_pdb(self.linker_pdb)
-			self.add_CRYST1(os.path.basename(self.linker_pdb),os.path.basename("linker.pdb"))
-			with open(self.linker_pdb, 'r') as file:
+			self.fusion_pdb = os.path.join(self.base,f'output_models',f'{self.native_pdb}-hlx{self.linker_variant}-{self.client_pdb}.pdb')
+			self.fusion.dump_pdb(self.fusion_pdb)
+			self.add_CRYST1(self.fusion_pdb,self.native_pdb_path)
+			with open(self.fusion_pdb, 'r') as file:
 				lines = iter(file)
 				for line in lines:
 					if 'CRYST1' in line:
 						p = re.compile(r'\d+\.\d+')
 						a = float(p.search(line).group())
-
 					if 'ATOM' in line:
 						x_coord = float(line[31:39].strip())
 						if x_coord>self.furthest_x:
 							self.furthest_x = x_coord
 
 			#Filter:
-			score = self.sf(self.TELSAM)
+			score = self.sf(self.fusion)
 			if score<10000:
 				#Record self.base score of linker variant:
 				with open(os.path.join(self.base,f'scores_file.txt'),'a') as scores:
-					scores.write(f'Linker file: {self.linker_pdb}\n')
+					scores.write(f'Linker file: {self.fusion_pdb}\n')
 					scores.write(f'score: {score}\n')
-					pdb_path = os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}.pdb')
-					sequence = self.TELSAM.sequence()	
+					pdb_path = os.path.join(self.output_models_path,f'{self.native_pdb}-hlx{self.linker_variant}-{self.client_pdb}.pdb')
+					sequence = self.fusion.sequence()	
 					with open (f'{pdb_path.removesuffix('.pdb')}.fasta', 'w') as f:
 						f.write(">"+pdb_path+", score (REU): "+"{:.3e}".format(score)+"\n"+"HHHHHHHHHH"+str(sequence).strip('X'))
-			self.TELSAM.pdb_info().name("Fusion")
-			self.pmm.apply(self.TELSAM)
-			#self.pmm.send_energy(self.TELSAM)
+			self.fusion.pdb_info().name("Fusion")
+			self.pmm.apply(self.fusion)
+			#self.pmm.send_energy(self.fusion)
 
 		except Exception as e:
 			print(e,file=sys.stderr)
@@ -812,6 +855,49 @@ class TELSetta:
 		#native client.
 		pass
 
+	def score_by_chain(self,pose):
+		total = self.sf(pose)
+		scores = {}
+		fa_reps = {}
+		fa_rep_weight = self.sf.get_weight(fa_rep)
+		for chain in range(1, pose.num_chains() + 1):
+			begin = pose.chain_begin(chain)
+			end = pose.chain_end(chain)
+			scores[chain] = sum(
+				pose.energies().residue_total_energy(i)
+				for i in range(begin, end + 1)
+			)
+			fa_reps[chain] = sum(
+				pose.energies().residue_total_energies(i)[pyrosetta.rosetta.core.scoring.fa_rep]*fa_rep_weight
+				for i in range(begin, end + 1)
+			)
+		return total, scores, fa_reps
+
+	def determine_intra_polymer_energy_per_chain_from_pdb(self,pdb):
+		"""Returns the energy of a single polymer by blowing up the unit cell in the non-polymer propagating directions
+		before running SetupForSymmetryMover and then subtracting the energies of the two chains with the lowest fa_reps,
+		which are theoretically the caps of the polymer (untested)."""
+		rosetta.basic.options.set_real_option("cryst:interaction_shell",26.0)
+		polymer_pdb = os.path.join(self.output_models_path,f'{self.client_pdb}-hlx{self.linker_variant}-{self.client_pdb}_polymer.pdb')
+		self.change_cell(pdb,polymer_pdb,wa=self.furthest_x*3,wb=self.furthest_x*3)
+		poly_pose = pose_from_pdb(polymer_pdb)
+		makesym = SetupForSymmetryMover("CRYST1")
+		makesym.apply(poly_pose)
+		self.interface_refine(poly_pose)
+		poly_pose.pdb_info().name("polymer_")
+		self.pmm.apply(poly_pose)
+		energy, scores, fa_reps = self.score_by_chain(poly_pose)
+		fa_reps_list = list(fa_reps.values())
+		lowest_fa_rep = np.argmin(fa_reps_list)
+		fa_reps_list.pop(lowest_fa_rep)
+		second_lowest_fa_rep = np.argmin(fa_reps_list)
+		if lowest_fa_rep<=second_lowest_fa_rep:
+			second_lowest_fa_rep+=1
+		energy_per_chain = (energy-scores[lowest_fa_rep]-scores[second_lowest_fa_rep])/(poly_pose.num_chains()-2)
+		fa_rep_per_chain = (sum(fa_reps_list)-fa_reps_list[lowest_fa_rep]-fa_reps_list[second_lowest_fa_rep])/(poly_pose.num_chains()-2)
+		rosetta.basic.options.set_real_option("cryst:interaction_shell",12.0)
+		return energy_per_chain, fa_rep_per_chain
+
 	###This is where I'm replacing the decision tree with Monte Carlo methodology.
 	def monte_carlo_interface_minimization(self):
 		"""monte_carlo_interface_minimization runs a Monte Carlo algorithm to change the degree of rotation of the pose\
@@ -822,19 +908,20 @@ class TELSetta:
 		Currently, the kT of this Monte Carlo method is set at 3.3. Notably, the method is not foolproof. If the lowest achievable energy is relatively\
 		close to higher interfaced energies, you will not be able to isolate it. It is not unusual for the score to dip and rise continuously, unless\
 		a clear energy well can be accessed and the gaussian steps and kT are small enough to limit the pose's movement to the inside of that energy well."""
-		ucab = self.get_CRYST1(self.linker_pdb)[0]
+		print(f'Beginning Monte-Carlo interface minimization')
+		ucab = self.get_CRYST1(self.fusion_pdb)[0]
 		symm_pose = None
 		for u_sample in range(15):
 			test_ucab = round(ucab + random.gauss(-5,5),3)
-			ucab_pdb = os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}_{test_ucab}.pdb')
-			self.change_cell(self.linker_pdb,ucab_pdb,wa=test_ucab,wb=test_ucab)
+			ucab_pdb = os.path.join(self.output_models_path,f'{self.client_pdb}-hlx{self.linker_variant}-{self.client_pdb}_{test_ucab}.pdb')
+			self.change_cell(self.fusion_pdb,ucab_pdb,wa=test_ucab,wb=test_ucab)
 			symm_pose = pose_from_pdb(ucab_pdb)
 			makesym = SetupForSymmetryMover("CRYST1")
 			makesym.apply(symm_pose)
 			self.add_coordinate_constraints(symm_pose)
 			deg = 0
 			print(f'Refining interface for {ucab_pdb}:')
-			starting_energy = self.interface_refine(symm_pose)#this has to come before self.interfaced, because it changes self.interfaced based on whether the interface scoring works.
+			starting_interface_energy, starting_interface_fa_rep = self.interface_refine(symm_pose) #this has to come before self.interfaced, because it changes self.interfaced based on whether the interface scoring works.
 			if not self.passes_fa_rep_filter(symm_pose):
 				ucab=ucab+3
 				u_sample = u_sample-1
@@ -851,36 +938,37 @@ class TELSetta:
 					makesym = SetupForSymmetryMover("CRYST1")
 					makesym.apply(symm_pose)
 					self.add_coordinate_constraints(symm_pose)
-					energy = self.interface_refine(symm_pose)#this has to come before self.interfaced, because it changes self.interfaced based on whether the interface scoring works.
+					interface_energy, interface_fa_rep = self.interface_refine(symm_pose)#this has to come before self.interfaced, because it changes self.interfaced based on whether the interface scoring works.
 					if not self.passes_fa_rep_filter(symm_pose):
 						symm_pose.pdb_info().name("failed_degree_pose")
 						self.pmm.apply(symm_pose)
 						#self.pmm.send_energy(symm_pose)
 						d_sample = d_sample-1
 						continue
-					symm_pose.dump_pdb(os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}_{test_ucab}_{test_deg}_symmetric.pdb'))
-					print(f'Comparing native for {ucab_pdb}, {self.native_PDB}:')
+					symm_pose.dump_pdb(os.path.join(self.output_models_path,f'{self.client_pdb}-hlx{self.linker_variant}-{self.client_pdb}_{test_ucab}_{test_deg}_symmetric.pdb'))
+					print(f'Comparing native for {ucab_pdb}, {self.native_pdb_path}:')
 					self.compare_native(symm_pose=symm_pose)
 					if self.interfaced:
 						print(f'Interface successfully refined for {ucab_pdb}:')
 						symm_pose.pdb_info().name("pmm")
 						self.pmm.apply(symm_pose)
 						#self.pmm.send_energy(symm_pose)
-						delta_e = energy - self.scores[self.interfaced]
+						delta_e = interface_energy - self.scores[self.interfaced]
 						if delta_e<=0 or random.random()<math.exp(-delta_e/3.3):
-							self.min_score_pdbs[self.interfaced] = os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}_{test_ucab}_{test_deg}.pdb')
-							self.scores[self.interfaced] = energy
+							self.min_score_pdbs[self.interfaced] = os.path.join(self.base,f'{self.client_pdb}-hlx{self.linker_variant}-{self.client_pdb}_{test_ucab}_{test_deg}.pdb')
+							self.scores[self.interfaced] = interface_energy
 							ucab = test_ucab
 							deg = test_deg
 							#RECORD FOR LATER
 							self.interfaced_energies_vs_ucab_vs_deg['linker'].append(int(self.linker_variant))
 							self.interfaced_energies_vs_ucab_vs_deg["ucab"].append(int(float(test_ucab)))
 							self.interfaced_energies_vs_ucab_vs_deg["deg"].append(int(float(test_deg)))
-							self.interfaced_energies_vs_ucab_vs_deg['energy'].append(float(energy))
+							self.interfaced_energies_vs_ucab_vs_deg['energy'].append(float(interface_energy))
+							#self.interfaced_energies_vs_ucab_vs_deg['fa_rep'].append(float(fa_rep))
 							scores_file = self.scores_files[self.interfaced]
 							with open(scores_file,'a') as scores:
 								scores.write(f'{self.linker_variant}_{test_ucab}_{test_deg}\n')
-								scores.write(f'Score: {energy}\n')
+								scores.write(f'Interface Energy: {interface_energy}\n')
 					else:
 						print(f'Interface refinement failed for {ucab_pdb}:')
 						symm_pose.pdb_info().name("failed_interface_pose")
@@ -893,37 +981,49 @@ class TELSetta:
 		#self.chart(self.linker_variant)
 
 	def exhaustive_search(self):
-		ucab = self.get_CRYST1(self.linker_pdb)[0]
+		ucab = self.get_CRYST1(self.fusion_pdb)[0]
 		symm_pose = None
-		for ucab in range(self.furthest_x*2,self.furthest_x*2-30,-1):
-			ucab_pdb = os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}_{ucab}.pdb')
-			self.change_cell(self.linker_pdb,ucab_pdb,wa=ucab,wb=ucab)
+		start_poly_pose = pose_from_pdb(self.fusion_pdb)
+		makesym = SetupForSymmetryMover("CRYST1")
+		makesym.apply(start_poly_pose)
+		#polymer_energy_per_chain, polymer_fa_rep_per_chain = self.determine_intra_polymer_energy_per_chain_from_pdb(self.fusion_pdb)
+		self.add_coordinate_constraints(start_poly_pose)						
+		starting_polymer_energy, starting_polymer_fa_rep = self.interface_refine(start_poly_pose)
+		print(f'starting polymer energy: {starting_polymer_energy}')
+		print(f'starting polymer fa_rep: {starting_polymer_fa_rep}')
+		for ucab in range(round(self.furthest_x*2+5),round(self.furthest_x*2)-35,-1):
+			ucab_pdb = os.path.join(self.output_models_path,f'{self.client_pdb}-hlx{self.linker_variant}-{self.client_pdb}_{ucab}.pdb')
+			self.change_cell(self.fusion_pdb,ucab_pdb,wa=ucab,wb=ucab)
 			symm_pose = pose_from_pdb(ucab_pdb)
-			makesym = SetupForSymmetryMover("CRYST1")
-			makesym.apply(symm_pose)
-			self.add_coordinate_constraints(symm_pose)
 			for deg in range(-30,30,1):
-				self.rotate_pose(symm_pose, deg)
-				energy = self.interface_refine(symm_pose)
-				symm_pose.dump_pdb(os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}_{ucab}_{deg}_symmetric.pdb'))
-				self.compare_native(symm_pose=symm_pose)
+				rotated_pose = symm_pose.clone()
+				self.rotate_pose(rotated_pose, deg)
+				makesym = SetupForSymmetryMover("CRYST1")
+				makesym.apply(rotated_pose)
+				self.add_coordinate_constraints(rotated_pose)
+				energy, fa_rep = self.interface_refine(rotated_pose)
+				d_energy = energy-starting_polymer_energy
+				d_fa_rep = fa_rep-starting_polymer_fa_rep
+				rotated_pose.dump_pdb(os.path.join(self.output_models_path,f'{self.native_pdb}-hlx{self.linker_variant}-{self.client_pdb}_{ucab}_{deg}_symmetric.pdb'))
+				#self.compare_native(rotated_pose=symm_pose)
 				if self.interfaced:
-					symm_pose.pdb_info().name("pmm")
-					self.pmm.apply(symm_pose)
+					rotated_pose.pdb_info().name("pmm")
+					self.pmm.apply(rotated_pose)
 					#RECORD FOR LATER
 					self.interfaced_energies_vs_ucab_vs_deg['linker'].append(int(self.linker_variant))
 					self.interfaced_energies_vs_ucab_vs_deg["ucab"].append(int(float(ucab)))
 					self.interfaced_energies_vs_ucab_vs_deg["deg"].append(int(float(deg)))
-					self.interfaced_energies_vs_ucab_vs_deg['energy'].append(float(energy))
+					self.interfaced_energies_vs_ucab_vs_deg['delta energy'].append(float(d_energy))
+					self.interfaced_energies_vs_ucab_vs_deg['delta fa_rep'].append(float(d_fa_rep))
 					scores_file = self.scores_files[self.interfaced]
 					with open(scores_file,'a') as scores:
 						scores.write(f'{self.linker_variant}_{ucab}_{deg}\n')
-						scores.write(f'Score: {energy}\n')
+						scores.write(f'Interface energy minus initial polymer interface energy: {d_energy}\n')
 		self.chart(self.linker_variant)
 
 	def picker(self):
-		ucab_pdb = os.path.join(self.base,f'{self.TELSAM_version}--{self.client_pdb}_{self.linker_variant}_{str(int(float(self.unit_cell_ab)))}.pdb')
-		self.change_cell(self.linker_pdb,ucab_pdb,wa=self.unit_cell_ab,wb=self.unit_cell_ab)
+		ucab_pdb = os.path.join(self.output_models_path,f'{self.native_pdb}-hlx{self.linker_variant}-{self.client_pdb}_{str(int(float(self.unit_cell_ab)))}.pdb')
+		self.change_cell(self.fusion_pdb,ucab_pdb,wa=self.unit_cell_ab,wb=self.unit_cell_ab)
 		symm_pose = pose_from_file(ucab_pdb)
 		self.rotate_pose(symm_pose,self.degree_rotation)
 		sequence = symm_pose.sequence()
@@ -938,30 +1038,27 @@ class TELSetta:
 		self.chart(self.linker_variant)
 
 	def re_test(self):
-		#This function is intended to re-test a previously generated or experimentally validated pose.
-		if self.native_PDB is None:
+		"""This function is intended to re-test a previously generated or experimentally validated pose."""
+		if self.native_pdb is None:
 			print("No PDB provided for re-testing.")
 			return
-		#later on, this will accept a test_PDB, rather than a native_PDB
-		url = f"https://files.rcsb.org/download/{self.native_PDB}.pdb"
+		#later on, this will accept a test_PDB, rather than a native_pdb
+		url = f"https://files.rcsb.org/download/{self.native_pdb}.pdb"
 		pdb_text = requests.get(url,headers=self.headers).text
-		with open(os.path.join(self.base,f"{self.native_PDB}.pdb"),"w") as file:
+		with open(os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"),"w") as file:
 			file.write(pdb_text)
-		cleanATOM(os.path.join(self.base,f"{self.native_PDB}.pdb"))
-		self.add_CRYST1(os.path.join(self.base,f"{self.native_PDB}.clean.pdb"),os.path.join(self.base,f"{self.native_PDB}.pdb"))
-		symm_pose = pose_from_file(os.path.join(self.base,f"{self.native_PDB}.clean.pdb"))
-		os.remove(os.path.join(self.base,f"{self.native_PDB}.pdb"))
-		os.remove(os.path.join(self.base,f"{self.native_PDB}.clean.pdb"))
-		calculator_factory = CalculatorFactory.Instance()
-		if not calculator_factory.check_calculator_exists("sasa"):
-			calculator_factory.register_calculator("sasa", SasaCalculatorLegacy())
-		print(f'Re-test results for {self.native_PDB}:')
+		cleanATOM(os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"))
+		self.add_CRYST1(os.path.join(self.input_models_path,f"{self.native_pdb}.clean.pdb"),os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"))
+		symm_pose = pose_from_file(os.path.join(self.input_models_path,f"{self.native_pdb}.clean.pdb"))
+		os.remove(os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"))
+		os.remove(os.path.join(self.input_models_path,f"{self.native_pdb}.clean.pdb"))
+		print(f'Re-test results for {self.native_pdb}:')
 		print(f"Buried unsatisfied polars: {BuriedUnsatHbondFilter().report_sm(symm_pose)}")
 		print(f'Total SASA: {TotalSasaFilter().report_sm(symm_pose)}')
 		makesym = SetupForSymmetryMover("CRYST1")
 		makesym.apply(symm_pose)
 		#self.add_coordinate_constraints(symm_pose)
-		print(f'Re-test results for symmetrized {self.native_PDB}:')
+		print(f'Re-test results for symmetrized {self.native_pdb}:')
 		print(f'Shape complementarity: {ShapeComplementarityFilter().report_sm(symm_pose)}')
 		print(f"Buried unsatisfied interfacial polars: {BuriedUnsatHbondFilter().report_sm(symm_pose)}")
 		print(f'Total SASA: {TotalSasaFilter().report_sm(symm_pose)}')
@@ -975,29 +1072,29 @@ class TELSetta:
 			self.pmm.apply(symm_pose)
 		
 	def compare_native(self, symm_pose):
-		if self.native_PDB is None:
+		if self.native_pdb is None:
 			print("No native PDB provided for comparison.")
 			return
-
-		url = f"https://files.rcsb.org/download/{self.native_PDB}.pdb"
+		url = f"https://files.rcsb.org/download/{self.native_pdb}.pdb"
 		pdb_text = requests.get(url,headers=self.headers).text
-		with open(os.path.join(self.base,f"{self.native_PDB}.pdb"),"w") as file:
+		with open(os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"),"w") as file:
 			file.write(pdb_text)
-		cleanATOM(os.path.join(self.base,f"{self.native_PDB}.pdb"))
-		native_pose = pose_from_file(os.path.join(self.base,f"{self.native_PDB}.clean.pdb"))
-		os.remove(os.path.join(self.base,f"{self.native_PDB}.pdb"))
-		os.remove(os.path.join(self.base,f"{self.native_PDB}.clean.pdb"))
+		cleanATOM(os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"))
+		native_pose = pose_from_file(os.path.join(self.input_models_path,f"{self.native_pdb}.clean.pdb"))
+		os.remove(os.path.join(self.input_models_path,f"{self.native_pdb}.pdb"))
+		os.remove(os.path.join(self.input_models_path,f"{self.native_pdb}.clean.pdb"))
 		rmsd = CA_rmsd(native_pose, symm_pose)
 		print(f"RMSD to native structure: {rmsd}")
 
 def main():
 	TELSetta1 = TELSetta()
-	TELSetta1.re_test()
+	#TELSetta1.re_test()
 	if TELSetta1.TELSAM_version=="1TEL" and TELSetta1.client_pdb!=None:
 		TELSetta1.fuse()
-		if bool(TELSetta1.unit_cell_ab==None and TELSetta1.degree_rotation==None) or TELSetta1.optimize==True:
+		if TELSetta1.exhaustive==True:
+			TELSetta1.exhaustive_search()
+		elif bool(TELSetta1.unit_cell_ab==None and TELSetta1.degree_rotation==None) or TELSetta1.optimize==True:
 			TELSetta1.monte_carlo_interface_minimization()
-
 		elif TELSetta1.unit_cell_ab!=None and TELSetta1.degree_rotation!=None and TELSetta1.optimize==False:
 			TELSetta1.picker()
 		else:

@@ -1,2 +1,0 @@
-Linker file: /home/milesjb/TELSAM-Fusion-Crystallography-with-Rosetta/0/1TEL--9ZNB_0.pdb
-score: -629.157930869088
